@@ -56,9 +56,11 @@ jobs:
           # O ZIP em trânsito nunca faz parte do histórico de main.
           with tempfile.TemporaryDirectory() as folder:
               package = Path(folder) / name
-              with package.open("wb") as output:
-                  subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github.raw+json",
-                                  api + "/contents/pacote.zip?ref=" + sha], check=True, stdout=output)
+              # Baixar os bytes diretamente, sem passar o ZIP por filtros de texto do CLI.
+              subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location",
+                              "--retry", "4", "--retry-all-errors", "--max-time", "60",
+                              "--proto", "=https", "--output", str(package),
+                              f"https://raw.githubusercontent.com/{repo}/{sha}/pacote.zip"], check=True)
               digest = hashlib.sha256(package.read_bytes()).hexdigest()
               if digest != data["sha256"]:
                   raise SystemExit("O SHA-256 do arquivo recebido não confere.")
