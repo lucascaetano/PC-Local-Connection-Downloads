@@ -1,0 +1,88 @@
+name: Publicar ZIP recebido
+
+on:
+  push:
+    branches: ['entrega-zip-*']
+
+permissions:
+  contents: write
+
+jobs:
+  publicar:
+    if: github.repository == 'lucascaetano/PC-Local-Connection-Downloads' && github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Conferir pacote e publicar a versão
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          from pathlib import Path
+          from urllib.parse import quote
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          api = "repos/" + repo
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          sha = os.environ["GITHUB_SHA"]
+          branch = os.environ["GITHUB_REF_NAME"]
+          if not re.fullmatch(r"entrega-zip-[0-9a-f]{32}", branch) or event["after"] != sha:
+              raise SystemExit("Referência de entrega inválida.")
+          data = json.loads(event["head_commit"]["message"])
+          tag, name = data["tag"], data["name"]
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./+-]{0,180}", tag):
+              raise SystemExit("Tag inválida.")
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,180}\.[zZ][iI][pP]", name):
+              raise SystemExit("Nome de arquivo inválido.")
+          if type(data["prerelease"]) is not bool:
+              raise SystemExit("Tipo de release inválido.")
+
+          def get(path):
+              result = subprocess.run(["gh", "api", api + path], capture_output=True)
+              if result.returncode:
+                  if b"(HTTP 404)" in result.stderr:
+                      return None
+                  raise SystemExit(result.stderr.decode())
+              return json.loads(result.stdout)
+
+          endpoint = "/releases/tags/" + quote(tag, safe="")
+          # A tag aponta para main, que só contém a automação pública.
+          # O ZIP em trânsito nunca faz parte do histórico de main.
+          with tempfile.TemporaryDirectory() as folder:
+              package = Path(folder) / name
+              with package.open("wb") as output:
+                  subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github.raw+json",
+                                  api + "/contents/pacote.zip?ref=" + sha], check=True, stdout=output)
+              digest = hashlib.sha256(package.read_bytes()).hexdigest()
+              if digest != data["sha256"]:
+                  raise SystemExit("O SHA-256 do arquivo recebido não confere.")
+              release = get(endpoint)
+              if release is None:
+                  if get("/git/ref/tags/" + quote(tag, safe="/")) is not None:
+                      raise SystemExit("A tag já existe sem uma release publicada. Confira antes de continuar.")
+                  notes = (f"**Windows 10 e 11 de 64 bits**\n\nBaixe **{name}** e extraia o ZIP para uma pasta fixa. "
+                           "Abra **PC Local Connection.exe** e consulte **LEIA-ME.txt** para configurar os dois PCs.\n\n"
+                           f"SHA-256 do ZIP\n\n{digest}")
+                  flags = ["--prerelease", "--latest=false"] if data["prerelease"] else []
+                  subprocess.run(["gh", "release", "create", tag, str(package), "--repo", repo,
+                                  "--target", "main", "--title", "PC Local Connection " + tag,
+                                  "--notes", notes, *flags], check=True)
+                  release = get(endpoint)
+              if not release or release["draft"] or release["tag_name"] != tag or release["prerelease"] != data["prerelease"]:
+                  raise SystemExit("O tipo ou a tag da release pública não confere. Nada foi substituído.")
+              assets = release["assets"]
+              if len(assets) != 1 or assets[0]["name"] != name or assets[0]["state"] != "uploaded" or assets[0]["digest"] != "sha256:" + digest:
+                  raise SystemExit("A versão pública tem outro anexo. Nada foi substituído.")
+              print("Arquivo confirmado:", assets[0]["browser_download_url"])
+
+          # Apaga apenas a referência descartável criada para esta entrega.
+          ref = "/git/refs/heads/" + branch
+          if get("/git/ref/heads/" + branch)["object"]["sha"] != sha:
+              raise SystemExit("A referência de entrega mudou. Limpeza cancelada.")
+          subprocess.run(["gh", "api", "--method", "DELETE", api + ref], check=True)
